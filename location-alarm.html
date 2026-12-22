@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Location alarm</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1b1f24; --muted:#5f6b78; --accent:#2563eb; --danger:#dc2626; --border:#dde2e8; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#0f1216; --card:#181c22; --text:#e8ecf1; --muted:#9aa5b1; --accent:#60a5fa; --danger:#f87171; --border:#2a313a; } }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:14px 16px 6px; }
+  h1 { font-size:1.25rem; margin:0; }
+  header p { margin:4px 0 0; color:var(--muted); font-size:.9rem; }
+  main { padding:8px 16px 32px; max-width:720px; margin:0 auto; display:grid; gap:12px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px; }
+  #map { height:340px; border-radius:10px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  input[type=text] { flex:1; min-width:0; padding:10px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:1rem; }
+  input[type=range] { flex:1; }
+  button { padding:10px 14px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:.95rem; cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  button.danger { background:var(--danger); color:#fff; border-color:var(--danger); }
+  .muted { color:var(--muted); font-size:.88rem; }
+  ul { list-style:none; margin:0; padding:0; display:grid; gap:8px; }
+  li { display:flex; justify-content:space-between; gap:8px; align-items:center; border:1px solid var(--border); border-radius:8px; padding:8px 10px; }
+  li b { display:block; }
+  #results button { display:block; width:100%; text-align:left; margin-top:6px; }
+  #ringing { position:fixed; inset:0; background:var(--danger); color:#fff; display:none; flex-direction:column; align-items:center; justify-content:center; gap:16px; z-index:9999; text-align:center; padding:16px; }
+  #ringing h2 { font-size:2rem; margin:0; }
+  #ringing button { font-size:1.3rem; padding:16px 32px; background:#fff; color:var(--danger); border:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>📍 Location alarm</h1>
+  <p>Map e jayga select korun — oi jaygar kache gelei alarm bajbe.</p>
+</header>
+<main>
+  <div class="card">
+    <div class="row">
+      <input id="q" type="text" placeholder="Jayga search korun (e.g. Shahbag, Dhaka)">
+      <button id="searchBtn">Search</button>
+    </div>
+    <div id="results"></div>
+  </div>
+
+  <div class="card">
+    <div id="map"></div>
+    <p class="muted" id="pickInfo">Map e tap kore destination select korun.</p>
+    <div class="row">
+      <label for="radius">Radius:</label>
+      <input id="radius" type="range" min="100" max="3000" step="50" value="500">
+      <span id="radiusVal">500 m</span>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="name" type="text" placeholder="Alarm er naam (optional)">
+      <button id="addBtn" class="primary" disabled>Alarm set korun</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <b>Active alarms</b>
+      <button id="trackBtn" class="primary">▶ Tracking start</button>
+    </div>
+    <p class="muted" id="status">Tracking bondho.</p>
+    <ul id="list"></ul>
+  </div>
+
+  <p class="muted">⚠️ Web version: phone e page ta khola rakhte hobe (screen on thakbe). Background e cholte native Android/iOS app lagbe.</p>
+</main>
+
+<div id="ringing">
+  <h2>⏰ Pouche gechen!</h2>
+  <p id="ringText"></p>
+  <button id="stopBtn">Stop</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const STORE = 'locationAlarms.v1';
+let alarms = [];
+try { alarms = JSON.parse(localStorage.getItem(STORE) || '[]'); } catch (e) {}
+const save = () => { try { localStorage.setItem(STORE, JSON.stringify(alarms)); } catch (e) {} };
+
+// ---- Map ----
+const map = L.map('map').setView([23.8103, 90.4125], 12); // Dhaka default
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, attribution: '&copy; OpenStreetMap'
+}).addTo(map);
+
+let picked = null, pickMarker = null, pickCircle = null, meMarker = null;
+const alarmLayers = L.layerGroup().addTo(map);
+
+function setPick(lat, lng, label) {
+  picked = { lat, lng, label };
+  const r = +$('radius').value;
+  if (!pickMarker) { pickMarker = L.marker([lat, lng]).addTo(map); pickCircle = L.circle([lat, lng], { radius: r }).addTo(map); }
+  else { pickMarker.setLatLng([lat, lng]); pickCircle.setLatLng([lat, lng]); }
+  $('pickInfo').textContent = 'Selected: ' + (label || lat.toFixed(5) + ', ' + lng.toFixed(5));
+  if (label && !$('name').value) $('name').value = label.split(',')[0];
+  $('addBtn').disabled = false;
+}
+map.on('click', e => setPick(e.latlng.lat, e.latlng.lng));
+$('radius').oninput = () => {
+  $('radiusVal').textContent = $('radius').value + ' m';
+  if (pickCircle) pickCircle.setRadius(+$('radius').value);
+};
+
+// ---- Search (OpenStreetMap Nominatim) ----
+async function search() {
+  const q = $('q').value.trim();
+  if (!q) return;
+  $('results').innerHTML = '<p class="muted">Khujchi…</p>';
+  try {
+    const res = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=5&q=' + encodeURIComponent(q));
+    const data = await res.json();
+    $('results').innerHTML = data.length ? '' : '<p class="muted">Kichu pawa jayni.</p>';
+    data.forEach(d => {
+      const b = document.createElement('button');
+      b.textContent = d.display_name;
+      b.onclick = () => { setPick(+d.lat, +d.lon, d.display_name); map.setView([+d.lat, +d.lon], 15); $('results').innerHTML = ''; };
+      $('results').appendChild(b);
+    });
+  } catch (e) { $('results').innerHTML = '<p class="muted">Search fail korlo. Map e tap kore select korun.</p>'; }
+}
+$('searchBtn').onclick = search;
+$('q').onkeydown = e => { if (e.key === 'Enter') search(); };
+
+// ---- Alarms list ----
+function render() {
+  alarmLayers.clearLayers();
+  $('list').innerHTML = alarms.length ? '' : '<p class="muted">Kono alarm nei.</p>';
+  alarms.forEach(a => {
+    L.circle([a.lat, a.lng], { radius: a.radius, color: a.fired ? '#9ca3af' : '#dc2626' }).addTo(alarmLayers);
+    const li = document.createElement('li');
+    const dist = a.lastDist != null ? ' · ' + fmt(a.lastDist) + ' dure' : '';
+    li.innerHTML = `<div><b></b><span class="muted">${a.radius} m radius${dist}${a.fired ? ' · ✅ bejeche' : ''}</span></div>`;
+    li.querySelector('b').textContent = a.name;
+    const del = document.createElement('button');
+    del.className = 'danger'; del.textContent = 'Delete';
+    del.onclick = () => { alarms = alarms.filter(x => x.id !== a.id); save(); render(); };
+    li.appendChild(del);
+    $('list').appendChild(li);
+  });
+}
+$('addBtn').onclick = () => {
+  if (!picked) return;
+  alarms.push({ id: Date.now(), name: $('name').value.trim() || 'Destination', lat: picked.lat, lng: picked.lng, radius: +$('radius').value, fired: false });
+  save(); render();
+  $('name').value = '';
+  if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+  if (!watchId) startTracking();
+};
+
+// ---- Distance ----
+function haversine(a, b) {
+  const R = 6371000, toR = x => x * Math.PI / 180;
+  const dLat = toR(b.lat - a.lat), dLng = toR(b.lng - a.lng);
+  const h = Math.sin(dLat/2)**2 + Math.cos(toR(a.lat)) * Math.cos(toR(b.lat)) * Math.sin(dLng/2)**2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+const fmt = m => m >= 1000 ? (m/1000).toFixed(1) + ' km' : Math.round(m) + ' m';
+
+// ---- Alarm sound (Web Audio, no file needed) ----
+let audioCtx = null, beepTimer = null, wakeLock = null;
+function unlockAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+function beep() {
+  const t = audioCtx.currentTime;
+  [0, 0.25, 0.5].forEach(off => {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = 'square'; o.frequency.value = 880;
+    g.gain.setValueAtTime(0.3, t + off); g.gain.setValueAtTime(0, t + off + 0.18);
+    o.connect(g).connect(audioCtx.destination);
+    o.start(t + off); o.stop(t + off + 0.2);
+  });
+}
+function ring(a) {
+  $('ringText').textContent = a.name + ' — ' + a.radius + ' m er moddhe chole esechen.';
+  $('ringing').style.display = 'flex';
+  unlockAudio(); beep();
+  clearInterval(beepTimer); beepTimer = setInterval(beep, 1000);
+  if (navigator.vibrate) navigator.vibrate([600, 300, 600, 300, 600]);
+  if ('Notification' in window && Notification.permission === 'granted') new Notification('⏰ Location alarm', { body: a.name + ' e pouche gechen!' });
+}
+$('stopBtn').onclick = () => { clearInterval(beepTimer); if (navigator.vibrate) navigator.vibrate(0); $('ringing').style.display = 'none'; };
+
+// ---- Tracking ----
+let watchId = null;
+async function startTracking() {
+  if (!('geolocation' in navigator)) { $('status').textContent = 'Ei browser e location support nei.'; return; }
+  unlockAudio(); // must happen on a user tap so the alarm can play later
+  try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+  watchId = navigator.geolocation.watchPosition(onPos, err => {
+    $('status').textContent = 'Location error: ' + err.message + ' (location permission din)';
+  }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
+  $('trackBtn').textContent = '■ Tracking stop';
+  $('status').textContent = 'Location khujchi…';
+}
+function stopTracking() {
+  if (watchId != null) navigator.geolocation.clearWatch(watchId);
+  watchId = null;
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  $('trackBtn').textContent = '▶ Tracking start';
+  $('status').textContent = 'Tracking bondho.';
+}
+$('trackBtn').onclick = () => watchId != null ? stopTracking() : startTracking();
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState === 'visible' && watchId != null && 'wakeLock' in navigator) {
+    try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+  }
+});
+
+function onPos(p) {
+  const me = { lat: p.coords.latitude, lng: p.coords.longitude };
+  if (!meMarker) { meMarker = L.circleMarker([me.lat, me.lng], { radius: 8, color: '#2563eb', fillOpacity: 0.9 }).addTo(map); map.setView([me.lat, me.lng], 14); }
+  else meMarker.setLatLng([me.lat, me.lng]);
+  $('status').textContent = 'Tracking chalu · accuracy ±' + Math.round(p.coords.accuracy) + ' m · ' + new Date().toLocaleTimeString();
+  alarms.forEach(a => {
+    a.lastDist = haversine(me, a);
+    if (!a.fired && a.lastDist <= a.radius) { a.fired = true; ring(a); }
+  });
+  save(); render();
+}
+
+render();
+</script>
+</body>
+</html>
